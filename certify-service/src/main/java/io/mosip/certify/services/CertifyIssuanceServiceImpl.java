@@ -119,24 +119,38 @@ public class CertifyIssuanceServiceImpl implements VCIssuanceService {
         if(!parsedAccessToken.isActive())
             throw new NotAuthenticatedException();
         // 2. Scope Validation
-        String scopeClaim = (String) parsedAccessToken.getClaims().getOrDefault("scope", "");
+        Object scopeObj = parsedAccessToken.getClaims().get("scope");
+        List<String> scopes = new ArrayList<>();
+
+        if (scopeObj instanceof String && !((String) scopeObj).isEmpty()) {
+            scopes.addAll(Arrays.asList(((String) scopeObj).split(Constants.SPACE)));
+        } else {
+            // Fallback to "aud" (Auth0 style)
+            Object audObj = parsedAccessToken.getClaims().get("aud");
+            if (audObj instanceof String) {
+                scopes.add((String) audObj);
+            } else if (audObj instanceof List) {
+                scopes.addAll((List<String>) audObj);
+            }
+        }
         CredentialMetadata credentialMetadata = null;
-        for(String scope : scopeClaim.split(Constants.SPACE)) {
-            Optional<CredentialMetadata> result = getScopeCredentialMapping(scope, credentialRequest.getFormat());
+	String credentialType = credentialRequest.getCredential_definition().getType().get(1);
+        for (String scope : scopes) {
+            Optional<CredentialMetadata> result = getScopeCredentialMapping(scope, credentialRequest.getFormat(), credentialType);
             if(result.isPresent()) {
                 credentialMetadata = result.get(); //considering only first credential scope
                 break;
             }
         }
 
-        if(credentialMetadata == null) {
-            log.error("No credential mapping found for the provided scope {}", scopeClaim);
+        if (credentialMetadata == null) {
+            log.error("No credential mapping found for the provided scope/audience {}", scopes);
             throw new CertifyException(ErrorConstants.INVALID_SCOPE);
         }
 
         // 3. Proof Validation
         ProofValidator proofValidator = proofValidatorFactory.getProofValidator(credentialRequest.getProof().getProof_type());
-        if(!proofValidator.validate((String)parsedAccessToken.getClaims().get(Constants.CLIENT_ID), getValidClientNonce(),
+        if(!proofValidator.validate((String)parsedAccessToken.getClaims().get("azp"),
                 credentialRequest.getProof())) {
             throw new CertifyException(ErrorConstants.INVALID_PROOF);
         }
@@ -144,6 +158,27 @@ public class CertifyIssuanceServiceImpl implements VCIssuanceService {
         // 4. Get VC from configured plugin implementation
         VCResult<?> vcResult = getVerifiableCredential(credentialRequest, credentialMetadata,
                 proofValidator.getKeyMaterial(credentialRequest.getProof()));
+        
+	JSONObject vcJson = null;
+        try {
+            vcJson = new JSONObject(vcResult.getCredential().toString());
+        } catch (JSONException e) {
+            log.error("Failed to parse VCResult to JSONObject", e);
+            throw new CertifyException(ErrorConstants.UNKNOWN_ERROR);
+        }
+        try {
+            Class<?> extendedPluginClass = Class.forName("io.mosip.certify.digitaliddataprovider.integration.service.ExtendedDataProviderPlugin");
+            if (extendedPluginClass.isInstance(dataProviderPlugin)) {
+                extendedPluginClass
+                    .getMethod("pushCredential", JSONObject.class)
+                    .invoke(dataProviderPlugin, vcJson);
+            }
+        } catch (ClassNotFoundException e) {
+            log.warn("ExtendedDataProviderPlugin not found at runtime, skipping pushCredential");
+        } catch (Exception e) {
+            log.error("Failed to push credential via ExtendedDataProviderPlugin", e);
+            throw new CertifyException(ErrorConstants.UNKNOWN_ERROR);
+        }
 
         auditWrapper.logAudit(Action.VC_ISSUANCE, ActionStatus.SUCCESS,
                 AuditHelper.buildAuditDto(parsedAccessToken.getAccessTokenHash(), "accessTokenHash"), null);
@@ -302,6 +337,10 @@ public class CertifyIssuanceServiceImpl implements VCIssuanceService {
 
     private VCResult<?> getVerifiableCredential(CredentialRequest credentialRequest, CredentialMetadata credentialMetadata,
                                                 String holderId) {
+        String credentialType = null;
+        if (credentialMetadata.getTypes() != null && credentialMetadata.getTypes().size() > 1) {
+            credentialType = credentialMetadata.getTypes().get(1);
+        }
         parsedAccessToken.getClaims().put("accessTokenHash", parsedAccessToken.getAccessTokenHash());
         VCRequestDto vcRequestDto = new VCRequestDto();
         vcRequestDto.setFormat(credentialRequest.getFormat());
@@ -316,7 +355,10 @@ public class CertifyIssuanceServiceImpl implements VCIssuanceService {
                 validateLdpVcFormatRequest(credentialRequest, credentialMetadata);
                 try {
                     // TODO(multitenancy): later decide which plugin out of n plugins is the correct one
-                    JSONObject jsonObject = dataProviderPlugin.fetchData(parsedAccessToken.getClaims());
+                    Map<String, Object> claims = new HashMap<>(parsedAccessToken.getClaims());
+                    claims.put("credential_type", credentialType);
+                    // TODO(multitenancy): later decide which plugin out of n plugins is the correct one
+                    JSONObject jsonObject = dataProviderPlugin.fetchData(claims);
                     Map<String, Object> templateParams = new HashMap<>();
                     templateParams.put(Constants.TEMPLATE_NAME, CredentialUtils.getTemplateName(vcRequestDto));
                     templateParams.put(Constants.ISSUER_URI, issuerURI);
@@ -360,11 +402,22 @@ public class CertifyIssuanceServiceImpl implements VCIssuanceService {
         throw new CertifyException(ErrorConstants.UNSUPPORTED_VC_FORMAT);
     }
 
-    private Optional<CredentialMetadata>  getScopeCredentialMapping(String scope, String format) {
+    private Optional<CredentialMetadata> getScopeCredentialMapping(String scope, String format, String credentialType) {
         Map<String, Object> vciMetadata = getCredentialIssuerMetadata("latest");
         LinkedHashMap<String, Object> supportedCredentials = (LinkedHashMap<String, Object>) vciMetadata.get("credential_configurations_supported");
         Optional<Map.Entry<String, Object>> result = supportedCredentials.entrySet().stream()
-                .filter(cm -> ((LinkedHashMap<String, Object>) cm.getValue()).get("scope").equals(scope)).findFirst();
+            .filter(cm -> {
+                LinkedHashMap<String, Object> metadata = (LinkedHashMap<String, Object>) cm.getValue();
+                if (!metadata.get("scope").equals(scope)) return false;
+                if (format.equals(VCFormats.LDP_VC)) {
+                    LinkedHashMap<String, Object> credentialDefinition = 
+                        (LinkedHashMap<String, Object>) metadata.get("credential_definition");
+                    List<String> types = (List<String>) credentialDefinition.get("type");
+                    return types.contains(credentialType);
+                }
+                return true; 
+            })
+            .findFirst();
 
         if(result.isPresent()) {
             LinkedHashMap<String, Object> metadata = (LinkedHashMap<String, Object>)result.get().getValue();
